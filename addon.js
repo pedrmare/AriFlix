@@ -3,14 +3,37 @@ const path = require('path')
 const express = require('express')
 const { addonBuilder, getRouter } = require('stremio-addon-sdk')
 
-const DATA_FILE = path.join(__dirname, 'data.json')
+const DATA_DIR = process.env.DATA_DIR || __dirname
+const DATA_FILE = path.join(DATA_DIR, 'data.json')
 const PORT = process.env.PORT || 7001
-const PASSWORD = process.env.ADMIN_PASSWORD || '' // opcional: protege a página /admin quando estiver online
+const PASSWORD = process.env.ADMIN_PASSWORD || ''
+
+// Armazenamento privado (Cloudflare R2, Backblaze B2 ou qualquer S3). Opcional.
+const S3_READY = !!(process.env.S3_ENDPOINT && process.env.S3_BUCKET && process.env.S3_KEY_ID && process.env.S3_SECRET)
+const LINK_HOURS = Number(process.env.SIGNED_URL_HOURS || 12)
+let s3, GetObjectCommand, getSignedUrl
+if (S3_READY) {
+  const { S3Client, GetObjectCommand: Cmd } = require('@aws-sdk/client-s3')
+  getSignedUrl = require('@aws-sdk/s3-request-presigner').getSignedUrl
+  GetObjectCommand = Cmd
+  s3 = new S3Client({
+    region: process.env.S3_REGION || 'auto',
+    endpoint: process.env.S3_ENDPOINT,
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
+    credentials: { accessKeyId: process.env.S3_KEY_ID, secretAccessKey: process.env.S3_SECRET }
+  })
+}
+// Gera um link temporário para um arquivo privado
+function signedLink(key) {
+  return getSignedUrl(s3, new GetObjectCommand({ Bucket: process.env.S3_BUCKET, Key: key }), { expiresIn: LINK_HOURS * 3600 })
+}
 
 function load() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) } catch (e) { return [] }
 }
 function save(items) {
+  fs.mkdirSync(DATA_DIR, { recursive: true })
   fs.writeFileSync(DATA_FILE, JSON.stringify(items, null, 2))
 }
 function parseMagnet(magnet) {
@@ -25,27 +48,57 @@ function parseMagnet(magnet) {
 // ---------- Add-on do Stremio ----------
 const manifest = {
   id: 'com.ariflix.addon',
-  version: '2.0.0',
+  version: '3.0.0',
   name: 'Ariflix',
-  description: 'Fontes de streaming do Ariflix',
-  resources: ['stream'],
+  description: 'Documentários e filmes do Ariflix',
+  resources: ['catalog', 'stream'],
   types: ['movie'],
   idPrefixes: ['tt'],
-  catalogs: []
+  catalogs: [{ type: 'movie', id: 'ariflix', name: 'Ariflix' }]
 }
 
 const builder = new addonBuilder(manifest)
 
-builder.defineStreamHandler(({ type, id }) => {
-  const streams = load()
-    .filter(item => item.imdbId === id)
-    .map(item => ({
-      name: 'Ariflix',
-      title: item.label || '1080p',
-      infoHash: item.infoHash,
-      sources: [...item.trackers.map(t => 'tracker:' + t), 'dht:' + item.infoHash]
-    }))
-  return Promise.resolve({ streams })
+// Lista de filmes cadastrados na tela inicial / Descobrir
+builder.defineCatalogHandler(({ type, id }) => {
+  if (type !== 'movie' || id !== 'ariflix') return Promise.resolve({ metas: [] })
+  const seen = new Set()
+  const metas = []
+  for (const item of load()) {
+    if (seen.has(item.imdbId)) continue
+    seen.add(item.imdbId)
+    metas.push({
+      id: item.imdbId,
+      type: 'movie',
+      name: item.name,
+      poster: item.poster || `https://images.metahub.space/poster/small/${item.imdbId}/img`
+    })
+  }
+  return Promise.resolve({ metas: metas.reverse() }) // mais recentes primeiro
+})
+
+// Fontes de vídeo na página do filme
+builder.defineStreamHandler(async ({ type, id }) => {
+  const streams = []
+  for (const item of load().filter(i => i.imdbId === id)) {
+    if (item.file && S3_READY) {
+      try {
+        streams.push({ name: 'Ariflix', title: (item.label || '1080p') + ' · direto', url: await signedLink(item.file) })
+      } catch (e) { console.error('Erro ao gerar link:', e.message) }
+    }
+    if (item.url) {
+      streams.push({ name: 'Ariflix', title: (item.label || '1080p') + ' · direto', url: item.url })
+    }
+    if (item.infoHash) {
+      streams.push({
+        name: 'Ariflix',
+        title: (item.label || '1080p') + ' · torrent',
+        infoHash: item.infoHash,
+        sources: [...(item.trackers || []).map(t => 'tracker:' + t), 'dht:' + item.infoHash]
+      })
+    }
+  }
+  return { streams }
 })
 
 // ---------- Painel para cadastrar ----------
@@ -59,7 +112,6 @@ function auth(req, res, next) {
 
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'admin.html')))
 
-// Busca o título no catálogo público do Stremio (Cinemeta) para achar o IMDb ID
 app.get('/api/search', auth, async (req, res) => {
   const q = String(req.query.q || '').trim()
   if (!q) return res.json([])
@@ -80,13 +132,30 @@ app.get('/api/search', auth, async (req, res) => {
 app.get('/api/items', auth, (req, res) => res.json(load()))
 
 app.post('/api/items', auth, (req, res) => {
-  const { magnet, imdbId, name, label } = req.body || {}
-  if (!magnet || !magnet.startsWith('magnet:')) return res.status(400).json({ error: 'Magnet link inválido' })
+  const { magnet, url, file, imdbId, name, label, poster } = req.body || {}
   if (!/^tt\d+$/.test(imdbId || '')) return res.status(400).json({ error: 'IMDb ID inválido (ex.: tt1234567)' })
-  const { infoHash, trackers } = parseMagnet(magnet)
-  if (!infoHash) return res.status(400).json({ error: 'Não achei o hash no magnet link' })
+  if (!magnet && !url && !file) return res.status(400).json({ error: 'Coloque o nome do arquivo, o link direto ou o magnet link' })
+
+  const item = { imdbId, name: name || imdbId, label: label || '1080p', poster: poster || '' }
+
+  if (file) {
+    if (!S3_READY) return res.status(400).json({ error: 'O armazenamento privado ainda não está configurado no servidor' })
+    item.file = file.trim()
+  }
+  if (url) {
+    if (!/^https?:\/\//.test(url)) return res.status(400).json({ error: 'O link do vídeo precisa começar com https://' })
+    item.url = url
+  }
+  if (magnet) {
+    if (!magnet.startsWith('magnet:')) return res.status(400).json({ error: 'Magnet link inválido' })
+    const { infoHash, trackers } = parseMagnet(magnet)
+    if (!infoHash) return res.status(400).json({ error: 'Não achei o hash no magnet link' })
+    item.infoHash = infoHash
+    item.trackers = trackers
+  }
+
   const items = load()
-  items.push({ imdbId, name: name || imdbId, label: label || '1080p', infoHash, trackers })
+  items.push(item)
   save(items)
   res.json({ ok: true })
 })
@@ -101,5 +170,5 @@ app.delete('/api/items/:i', auth, (req, res) => {
 app.use('/', getRouter(builder.getInterface()))
 
 app.listen(PORT, () => {
-  console.log(`Ariflix rodando!\nPainel para cadastrar: http://127.0.0.1:${PORT}/admin`)
+  console.log(`Ariflix rodando! Painel: http://127.0.0.1:${PORT}/admin`)
 })
