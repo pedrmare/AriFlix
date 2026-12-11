@@ -1,0 +1,12 @@
+{
+  "name": "ariflix",
+  "version": "2.0.0",
+  "description": "Add-on do Stremio: cole um magnet link e ele aparece como fonte no filme certo",
+  "main": "addon.js",
+  "scripts": { "start": "node addon.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "stremio-addon-sdk": "^1.6.10"
+  }
+}
