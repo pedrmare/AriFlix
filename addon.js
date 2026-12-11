@@ -8,15 +8,17 @@ const DATA_FILE = path.join(DATA_DIR, 'data.json')
 const PORT = process.env.PORT || 7001
 const PASSWORD = process.env.ADMIN_PASSWORD || ''
 
-// Armazenamento privado (Cloudflare R2, Backblaze B2 ou qualquer S3). Opcional.
+// Armazenamento privado (Backblaze B2, Cloudflare R2 ou qualquer S3)
 const S3_READY = !!(process.env.S3_ENDPOINT && process.env.S3_BUCKET && process.env.S3_KEY_ID && process.env.S3_SECRET)
 const LINK_HOURS = Number(process.env.SIGNED_URL_HOURS || 12)
-let s3, GetObjectCommand, getSignedUrl
+const DB_KEY = process.env.DB_KEY || 'ariflix-data.json' // a lista de filmes fica guardada no próprio bucket
+let s3, GetObjectCommand, PutObjectCommand, getSignedUrl
 if (S3_READY) {
-  const { S3Client, GetObjectCommand: Cmd } = require('@aws-sdk/client-s3')
+  const sdk = require('@aws-sdk/client-s3')
+  GetObjectCommand = sdk.GetObjectCommand
+  PutObjectCommand = sdk.PutObjectCommand
   getSignedUrl = require('@aws-sdk/s3-request-presigner').getSignedUrl
-  GetObjectCommand = Cmd
-  s3 = new S3Client({
+  s3 = new sdk.S3Client({
     region: process.env.S3_REGION || 'auto',
     endpoint: process.env.S3_ENDPOINT,
     requestChecksumCalculation: 'WHEN_REQUIRED',
@@ -24,18 +26,52 @@ if (S3_READY) {
     credentials: { accessKeyId: process.env.S3_KEY_ID, secretAccessKey: process.env.S3_SECRET }
   })
 }
-// Gera um link temporário para um arquivo privado
 function signedLink(key) {
   return getSignedUrl(s3, new GetObjectCommand({ Bucket: process.env.S3_BUCKET, Key: key }), { expiresIn: LINK_HOURS * 3600 })
 }
 
-function load() {
+// ---------- Lista de filmes (guardada em memória + salva no bucket) ----------
+let cache = []
+let canSave = true
+
+function readLocal() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) } catch (e) { return [] }
 }
-function save(items) {
-  fs.mkdirSync(DATA_DIR, { recursive: true })
-  fs.writeFileSync(DATA_FILE, JSON.stringify(items, null, 2))
+async function persist() {
+  const body = JSON.stringify(cache, null, 2)
+  if (S3_READY) {
+    await s3.send(new PutObjectCommand({ Bucket: process.env.S3_BUCKET, Key: DB_KEY, Body: body, ContentType: 'application/json' }))
+  } else {
+    fs.mkdirSync(DATA_DIR, { recursive: true })
+    fs.writeFileSync(DATA_FILE, body)
+  }
 }
+async function initData() {
+  if (!S3_READY) { cache = readLocal(); return }
+  try {
+    const r = await s3.send(new GetObjectCommand({ Bucket: process.env.S3_BUCKET, Key: DB_KEY }))
+    cache = JSON.parse(await r.Body.transformToString())
+    console.log('Lista carregada do armazenamento:', cache.length, 'filme(s)')
+  } catch (e) {
+    const missing = e.name === 'NoSuchKey' || (e.$metadata && e.$metadata.httpStatusCode === 404)
+    cache = readLocal()
+    if (missing) {
+      await persist() // primeira vez: cria a lista no bucket
+      console.log('Primeira vez: lista criada no armazenamento')
+    } else {
+      canSave = false // não salva, para não apagar a lista por engano
+      console.error('Não consegui ler a lista do armazenamento. Salvamento desligado:', e.message)
+    }
+  }
+}
+function load() { return cache }
+async function save(items) {
+  if (!canSave) throw new Error('Salvamento desligado: não consegui ler a lista do armazenamento')
+  const before = cache
+  cache = items
+  try { await persist() } catch (e) { cache = before; throw e }
+}
+
 function parseMagnet(magnet) {
   const url = new URL(magnet)
   const xt = url.searchParams.get('xt') || ''
@@ -48,7 +84,7 @@ function parseMagnet(magnet) {
 // ---------- Add-on do Stremio ----------
 const manifest = {
   id: 'com.ariflix.addon',
-  version: '3.0.0',
+  version: '3.2.0',
   name: 'Ariflix',
   description: 'Documentários e filmes do Ariflix',
   resources: ['catalog', 'stream'],
@@ -59,7 +95,6 @@ const manifest = {
 
 const builder = new addonBuilder(manifest)
 
-// Lista de filmes cadastrados na tela inicial / Descobrir
 builder.defineCatalogHandler(({ type, id }) => {
   if (type !== 'movie' || id !== 'ariflix') return Promise.resolve({ metas: [] })
   const seen = new Set()
@@ -74,10 +109,9 @@ builder.defineCatalogHandler(({ type, id }) => {
       poster: item.poster || `https://images.metahub.space/poster/small/${item.imdbId}/img`
     })
   }
-  return Promise.resolve({ metas: metas.reverse() }) // mais recentes primeiro
+  return Promise.resolve({ metas: metas.reverse() })
 })
 
-// Fontes de vídeo na página do filme
 builder.defineStreamHandler(async ({ type, id }) => {
   const streams = []
   for (const item of load().filter(i => i.imdbId === id)) {
@@ -131,7 +165,7 @@ app.get('/api/search', auth, async (req, res) => {
 
 app.get('/api/items', auth, (req, res) => res.json(load()))
 
-app.post('/api/items', auth, (req, res) => {
+app.post('/api/items', auth, async (req, res) => {
   const { magnet, url, file, imdbId, name, label, poster } = req.body || {}
   if (!/^tt\d+$/.test(imdbId || '')) return res.status(400).json({ error: 'IMDb ID inválido (ex.: tt1234567)' })
   if (!magnet && !url && !file) return res.status(400).json({ error: 'Coloque o nome do arquivo, o link direto ou o magnet link' })
@@ -154,21 +188,27 @@ app.post('/api/items', auth, (req, res) => {
     item.trackers = trackers
   }
 
-  const items = load()
-  items.push(item)
-  save(items)
-  res.json({ ok: true })
+  try {
+    await save([...load(), item])
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(500).json({ error: 'Não consegui salvar: ' + e.message })
+  }
 })
 
-app.delete('/api/items/:i', auth, (req, res) => {
-  const items = load()
+app.delete('/api/items/:i', auth, async (req, res) => {
+  const items = load().slice()
   items.splice(Number(req.params.i), 1)
-  save(items)
-  res.json({ ok: true })
+  try {
+    await save(items)
+    res.json({ ok: true })
+  } catch (e) {
+    res.status(500).json({ error: 'Não consegui remover: ' + e.message })
+  }
 })
 
 app.use('/', getRouter(builder.getInterface()))
 
-app.listen(PORT, () => {
-  console.log(`Ariflix rodando! Painel: http://127.0.0.1:${PORT}/admin`)
+initData().then(() => {
+  app.listen(PORT, () => console.log(`Ariflix rodando! Painel: http://127.0.0.1:${PORT}/admin`))
 })
