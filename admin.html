@@ -37,10 +37,16 @@
     <input id="pw" type="password">
   </div>
 
-  <label>1. Magnet link</label>
+  <label>1. Nome do arquivo no armazenamento privado (ex.: documentario.mp4)</label>
+  <input id="file" placeholder="documentario.mp4">
+
+  <label>ou link direto público do vídeo (.mp4)</label>
+  <input id="url" placeholder="https://...../filme.mp4">
+
+  <label>e/ou Magnet link (opcional, só funciona se você estiver semeando)</label>
   <input id="magnet" placeholder="magnet:?xt=urn:btih:...">
 
-  <label>2. Nome do filme (sugerido automaticamente, pode corrigir)</label>
+  <label>2. Nome do filme (digite e clique em Buscar)</label>
   <div class="row">
     <input id="query" placeholder="Ex.: Backrooms">
     <button id="searchBtn">Buscar</button>
@@ -114,18 +120,18 @@ async function search() {
     const img = document.createElement('img'); img.src = m.poster; img.alt = ''
     const t = document.createElement('div'); t.textContent = m.name + (m.year ? ' (' + m.year + ')' : '')
     d.append(img, t)
-    d.onclick = () => add(m.imdbId, m.name)
+    d.onclick = () => add(m.imdbId, m.name, m.poster)
     $('results').append(d)
   })
 }
 
-async function add(imdbId, name) {
-  const body = { magnet: $('magnet').value.trim(), imdbId, name, label: $('label').value.trim() }
+async function add(imdbId, name, poster) {
+  const body = { magnet: $('magnet').value.trim(), url: $('url').value.trim(), file: $('file').value.trim(), imdbId, name, poster, label: $('label').value.trim() }
   const r = await fetch('/api/items', { method: 'POST', headers: headers(), body: JSON.stringify(body) })
   const data = await r.json()
   if (!r.ok) return say(data.error || 'Erro ao salvar', false)
   say('Salvo! "' + name + '" já aparece no Stremio.', true)
-  $('magnet').value = ''; $('query').value = ''; $('results').innerHTML = ''
+  $('magnet').value = ''; $('url').value = ''; $('file').value = ''; $('query').value = ''; $('results').innerHTML = ''
   loadItems()
 }
 
